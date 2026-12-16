@@ -33,5 +33,7 @@
     "confirm": "#commentConfirmPop .btn-area button:not(.outline-black)",
     "score": "#evalScr"
   },
-  "max_pages": 30
+  "max_pages": 30,
+  "auto_text": true,
+  "auto_texts": []
 }

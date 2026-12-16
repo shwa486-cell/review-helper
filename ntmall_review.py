@@ -51,6 +51,8 @@ DEFAULT_CONFIG = {
         "score": "#evalScr",
     },
     "max_pages": 30,
+    "auto_text": True,
+    "auto_texts": [],
 }
 
 
@@ -550,6 +552,31 @@ def match_index(items, info):
     return None
 
 
+# 사용자가 준 키워드(좋음, 편안함, 가성비 좋음, 배송 빠름)로 쓴 후기. 폴더마다 돌아가며 사용.
+# 바꾸고 싶으면 config.json 의 "auto_texts" 에 직접 적으면 그 문장을 씁니다.
+DEFAULT_AUTO_TEXTS = [
+    "받아보니 전체적으로 좋아요. 사용감이 편안하고 이 가격에 이 정도면 가성비 좋은 상품이라고 생각합니다. 배송도 빨라서 만족스러웠어요.",
+    "배송이 빨라서 생각보다 일찍 받았어요. 직접 써 보니 편안하고 품질도 좋습니다. 가격 대비 만족도가 높아서 가성비 좋은 상품이에요.",
+    "가성비 좋은 상품 찾다가 구매했는데 만족합니다. 편안하게 잘 사용하고 있고 전반적으로 좋아요. 주문하고 배송도 빠르게 왔습니다.",
+]
+
+
+def fill_missing_texts(cfg):
+    """사진은 넣었는데 review.txt 가 없는 폴더에 후기(별점 기본값)를 넣는다.
+    이미 review.txt 가 있으면 건드리지 않는다."""
+    texts = cfg.get("auto_texts") or DEFAULT_AUTO_TEXTS
+    rdir = cfg["reviews_dir"]
+    n = 0
+    for i, d in enumerate(sorted(x for x in rdir.iterdir() if x.is_dir())):
+        has_photo = any(f.suffix.lower() in IMG_EXT for f in d.iterdir())
+        if has_photo and not (d / "review.txt").exists():
+            text = texts[i % len(texts)]
+            (d / "review.txt").write_text(f"별점: {cfg['default_rating']}\n{text}", encoding="utf-8")
+            n += 1
+    log(f"후기 자동 작성: 사진만 있던 폴더 {n}개에 review.txt 를 넣었습니다.")
+    return n
+
+
 def copy_same_products(cfg):
     """같은 상품을 여러 번 주문한 경우, 사진+후기가 준비된 폴더의 내용을
     같은 상품의 비어 있는 다른 주문 폴더로 복사한다. 이미 뭔가 들어 있는 폴더는 건드리지 않는다."""
@@ -592,6 +619,8 @@ def cmd_copy(cfg, args):
     if not cfg["reviews_dir"].exists():
         log("reviews 폴더가 없습니다. 먼저 목록 만들기를 실행하세요.")
         return
+    if cfg.get("auto_text", True):
+        fill_missing_texts(cfg)
     copy_same_products(cfg)
 
 
@@ -600,7 +629,9 @@ def cmd_post(cfg, args):
     if not rdir.exists():
         log("reviews 폴더가 없습니다. 먼저 'list' 를 실행하세요.")
         return
-    copy_same_products(cfg)
+    if cfg.get("auto_text", True):
+        fill_missing_texts(cfg)
+    # 같은 상품 복사는 자동으로 하지 않음 (원하면 3-1_같은상품복사.bat 실행)
     ready, skipped = [], []
     for d in sorted(x for x in rdir.iterdir() if x.is_dir()):
         data, why = read_folder(cfg, d)
