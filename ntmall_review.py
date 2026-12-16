@@ -550,11 +550,57 @@ def match_index(items, info):
     return None
 
 
+def copy_same_products(cfg):
+    """같은 상품을 여러 번 주문한 경우, 사진+후기가 준비된 폴더의 내용을
+    같은 상품의 비어 있는 다른 주문 폴더로 복사한다. 이미 뭔가 들어 있는 폴더는 건드리지 않는다."""
+    rdir = cfg["reviews_dir"]
+    groups = {}
+    for d in sorted(x for x in rdir.iterdir() if x.is_dir()):
+        info_p = d / "_상품정보.json"
+        if not info_p.exists():
+            continue
+        info = json.loads(info_p.read_text(encoding="utf-8"))
+        key = re.sub(r"\s+", "", info.get("product", ""))
+        if key:
+            groups.setdefault(key, []).append(d)
+    copied = 0
+    for key, dirs in groups.items():
+        if len(dirs) < 2:
+            continue
+        src = next((d for d in dirs if read_folder(cfg, d)[0]), None)
+        if not src:
+            continue
+        files = [f for f in src.iterdir() if f.suffix.lower() in IMG_EXT or f.name == "review.txt"]
+        n = 0
+        for d in dirs:
+            if d == src:
+                continue
+            has_content = any(f.suffix.lower() in IMG_EXT or f.name == "review.txt" for f in d.iterdir())
+            if has_content:
+                continue
+            for f in files:
+                shutil.copy2(f, d / f.name)
+            copied += 1
+            n += 1
+        if n:
+            log(f"  {src.name} → 같은 상품 {n}개 주문에 복사")
+    log(f"같은 상품 복사 완료: 비어 있던 폴더 {copied}개를 채웠습니다.")
+    return copied
+
+
+def cmd_copy(cfg, args):
+    if not cfg["reviews_dir"].exists():
+        log("reviews 폴더가 없습니다. 먼저 목록 만들기를 실행하세요.")
+        return
+    copy_same_products(cfg)
+
+
 def cmd_post(cfg, args):
     rdir = cfg["reviews_dir"]
     if not rdir.exists():
         log("reviews 폴더가 없습니다. 먼저 'list' 를 실행하세요.")
         return
+    copy_same_products(cfg)
     ready, skipped = [], []
     for d in sorted(x for x in rdir.iterdir() if x.is_dir()):
         data, why = read_folder(cfg, d)
@@ -679,13 +725,14 @@ def main():
     s.add_argument("--headless", action="store_true")
     s.add_argument("--stop-on-error", action="store_true")
     sub.add_parser("inspect", help="화면 구조 저장 (문제 해결용)")
+    sub.add_parser("copy", help="같은 상품의 다른 주문 폴더로 사진/후기 복사")
     args = ap.parse_args()
     LOG_FILE.write_text("", encoding="utf-8")
     log(f"실행: {args.cmd} / 프로그램 위치: {BASE}")
     cfg = load_config()
     log(f"상품 폴더 위치: {cfg['reviews_dir']}")
     try:
-        {"login": cmd_login, "list": cmd_list, "post": cmd_post, "inspect": cmd_inspect}[args.cmd](cfg, args)
+        {"login": cmd_login, "list": cmd_list, "post": cmd_post, "inspect": cmd_inspect, "copy": cmd_copy}[args.cmd](cfg, args)
     except SystemExit:
         raise
     except BaseException:
