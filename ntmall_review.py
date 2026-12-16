@@ -105,7 +105,7 @@ def open_browser(p, cfg, headless=False):
 
 def is_login_page(page):
     url = page.url.lower()
-    return "login" in url or page.locator("input[type=password]").count() > 0
+    return "login" in url or page.locator("input[type=password]:visible").count() > 0
 
 
 def goto_list(page, cfg):
@@ -115,8 +115,14 @@ def goto_list(page, cfg):
     except PWTimeout:
         pass
     if is_login_page(page):
-        log("로그인이 필요합니다. 먼저 'python ntmall_review.py login' 을 실행하세요.")
+        log(f"로그인 화면으로 이동됨 (주소: {page.url})")
+        log("로그인이 풀렸습니다. 2_로그인.bat 을 다시 실행하세요.")
         sys.exit(1)
+    # 목록이 늦게 그려지는 경우를 대비해 버튼이 보일 때까지 기다림
+    try:
+        page.get_by_text(re.compile(r"상품평\s*작성")).first.wait_for(state="visible", timeout=15000)
+    except PWTimeout:
+        log("15초 동안 '상품평작성' 버튼이 보이지 않았습니다.")
 
 
 # ----------------------------------------------------------------- 목록 수집
@@ -124,10 +130,13 @@ def goto_list(page, cfg):
 COLLECT_JS = r"""
 (btnText) => {
   const norm = s => (s || '').replace(/\s+/g, '');
-  const isBtn = el => norm(el.innerText) === norm(btnText);
+  const want = norm(btnText);
+  const ok = t => { t = norm(t); return t === want || t === want + '하기'; };
+  const isBtn = el => ok(el.innerText);
   const all = Array.from(document.querySelectorAll('a,button,span,div,input'))
     .filter(el => el.offsetParent !== null)
-    .filter(el => el.tagName === 'INPUT' ? norm(el.value) === norm(btnText) : isBtn(el));
+    .filter(el => el.tagName === 'INPUT' ? ok(el.value) : isBtn(el))
+    .filter(el => !el.closest('[data-ntm-modal]'));
   // 중첩된 요소 중 가장 안쪽만 사용
   const btns = all.filter(el => !all.some(o => o !== el && el.contains(o)));
   const countBtns = node => btns.filter(b => node.contains(b)).length;
@@ -169,7 +178,7 @@ def scroll_all(page, cfg):
     """무한 스크롤 / '더보기' 버튼으로 전체 목록 로드."""
     last = -1
     for _ in range(60):
-        n = page.get_by_text(cfg["write_button_text"], exact=True).count()
+        n = page.get_by_text(re.compile(r"상품평\s*작성")).count()
         if n == last:
             more = page.get_by_text(re.compile(r"^\s*더\s*보기")).first
             if more.count() and more.is_visible():
@@ -368,7 +377,7 @@ def cmd_login(cfg, args):
         log("로그인 후 '상품평' 목록 화면이 보이면 이 창에서 Enter 를 누르세요.")
         input()
         goto_list(page, cfg)
-        n = page.get_by_text(cfg["write_button_text"], exact=True).count()
+        n = page.get_by_text(re.compile(r"상품평\s*작성")).count()
         log(f"로그인 확인 완료. (지금 화면의 작성 가능 버튼 {n}개)")
         ctx.close()
 
@@ -379,9 +388,21 @@ def cmd_list(cfg, args):
         ctx, page = open_browser(p, cfg, headless=args.headless)
         goto_list(page, cfg)
         items = collect_items(page, cfg)
+        if not items:
+            out = BASE / "inspect"
+            out.mkdir(exist_ok=True)
+            (out / "list.html").write_text(page.content(), encoding="utf-8")
+            page.screenshot(path=str(out / "list.png"), full_page=True)
+            for i, fr in enumerate(page.frames[1:], 1):
+                try:
+                    (out / f"frame{i}.html").write_text(fr.content(), encoding="utf-8")
+                except Exception:
+                    pass
+            log(f"현재 주소: {page.url}")
         ctx.close()
     if not items:
-        log("작성 가능한 상품이 없거나 버튼을 찾지 못했습니다. (inspect 로 확인)")
+        log("상품을 하나도 찾지 못했습니다.")
+        log("'inspect' 폴더의 list.png, list.html 을 보내 주세요.")
         return
     seen = set()
     lines = ["순번\t남은기한\t주문번호\t상품명\t폴더"]
