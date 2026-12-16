@@ -98,14 +98,57 @@ def open_browser(p, cfg, headless=False):
             ctx = p.chromium.launch_persistent_context(**kwargs)
         else:
             raise
+    cookie_file = cfg["profile_dir"] / "saved_cookies.json"
+    if cookie_file.exists():
+        try:
+            ctx.add_cookies(json.loads(cookie_file.read_text(encoding="utf-8")))
+        except Exception as e:
+            log(f"저장된 로그인 정보를 불러오지 못했습니다: {e.__class__.__name__}")
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     page.set_default_timeout(15000)
     return ctx, page
 
 
+def save_cookies(ctx, cfg):
+    """브라우저를 닫으면 지워지는 세션 쿠키까지 파일로 저장."""
+    try:
+        cookies = ctx.cookies()
+        (cfg["profile_dir"] / "saved_cookies.json").write_text(
+            json.dumps(cookies, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
 def is_login_page(page):
     url = page.url.lower()
     return "login" in url or page.locator("input[type=password]:visible").count() > 0
+
+
+def wait_for_login(page, cfg, minutes=5):
+    log("로그인이 필요합니다. 열린 브라우저 창에서 로그인해 주세요.")
+    log(f"(로그인하면 자동으로 이어서 진행합니다. 최대 {minutes}분 기다립니다)")
+    end = time.time() + minutes * 60
+    while time.time() < end:
+        page.wait_for_timeout(2000)
+        try:
+            if not is_login_page(page):
+                break
+        except Exception:
+            continue
+    else:
+        log("로그인을 기다리다 시간이 지났습니다. 다시 실행해 주세요.")
+        sys.exit(1)
+    page.wait_for_timeout(2000)
+    save_cookies(page.context, cfg)
+    log("로그인 확인. 상품평 목록으로 이동합니다.")
+    page.goto(cfg["list_url"], wait_until="domcontentloaded")
+    try:
+        page.wait_for_load_state("networkidle", timeout=10000)
+    except PWTimeout:
+        pass
+    if is_login_page(page):
+        log("로그인 후에도 다시 로그인 화면으로 돌아왔습니다.")
+        sys.exit(1)
 
 
 def goto_list(page, cfg):
@@ -115,9 +158,7 @@ def goto_list(page, cfg):
     except PWTimeout:
         pass
     if is_login_page(page):
-        log(f"로그인 화면으로 이동됨 (주소: {page.url})")
-        log("로그인이 풀렸습니다. 2_로그인.bat 을 다시 실행하세요.")
-        sys.exit(1)
+        wait_for_login(page, cfg)
     # 목록이 늦게 그려지는 경우를 대비해 버튼이 보일 때까지 기다림
     try:
         page.get_by_text(re.compile(r"상품평\s*작성")).first.wait_for(state="visible", timeout=15000)
@@ -372,13 +413,11 @@ def click_submit(page, modal, cfg):
 def cmd_login(cfg, args):
     with sync_playwright() as p:
         ctx, page = open_browser(p, cfg)
-        page.goto(cfg["list_url"])
-        log("열린 브라우저에서 쇼핑엔티몰에 로그인하세요.")
-        log("로그인 후 '상품평' 목록 화면이 보이면 이 창에서 Enter 를 누르세요.")
-        input()
         goto_list(page, cfg)
+        save_cookies(ctx, cfg)
         n = page.get_by_text(re.compile(r"상품평\s*작성")).count()
         log(f"로그인 확인 완료. (지금 화면의 작성 가능 버튼 {n}개)")
+        save_cookies(ctx, cfg)
         ctx.close()
 
 
@@ -399,6 +438,7 @@ def cmd_list(cfg, args):
                 except Exception:
                     pass
             log(f"현재 주소: {page.url}")
+        save_cookies(ctx, cfg)
         ctx.close()
     if not items:
         log("상품을 하나도 찾지 못했습니다.")
@@ -515,6 +555,7 @@ def cmd_post(cfg, args):
                 wait = random.uniform(*cfg["delay_seconds"])
                 log(f"  {wait:.0f}초 대기")
                 time.sleep(wait)
+        save_cookies(ctx, cfg)
         ctx.close()
     log(f"끝. 성공 {ok}건 / 실패·건너뜀 {fail}건")
 
@@ -537,6 +578,7 @@ def cmd_inspect(cfg, args):
             (out / "modal.html").write_text(page.content(), encoding="utf-8")
             page.screenshot(path=str(out / "modal.png"))
             log("작성 창 저장")
+        save_cookies(ctx, cfg)
         ctx.close()
     log(f"'{out.name}' 폴더의 파일(list.html, modal.html, png)을 개발자에게 보내 주세요.")
 
