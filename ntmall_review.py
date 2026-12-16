@@ -567,6 +567,7 @@ def cmd_list(cfg, args):
     out.write_text("\n".join(lines), encoding="utf-8-sig")
     log(f"{len(items)}개 상품 폴더를 만들었습니다: {cfg['reviews_dir']}")
     log("각 폴더에 사진과 review.txt 를 넣은 뒤 'post' 를 실행하세요.")
+    write_todo(cfg)
 
 
 def match_index(items, info):
@@ -647,6 +648,28 @@ def copy_same_products(cfg):
     return copied
 
 
+def write_todo(cfg):
+    """사진이 아직 없는 상품을 상품별로 묶어 '사진필요목록.txt' 로 저장."""
+    rdir = cfg["reviews_dir"]
+    groups = {}
+    for d in sorted(x for x in rdir.iterdir() if x.is_dir()):
+        if any(f.suffix.lower() in IMG_EXT for f in d.iterdir()):
+            continue
+        info_p = d / "_상품정보.json"
+        name = d.name
+        if info_p.exists():
+            name = json.loads(info_p.read_text(encoding="utf-8")).get("product") or name
+        groups.setdefault(name, []).append(d.name)
+    lines = [f"사진이 필요한 상품 {len(groups)}종 / 주문 {sum(len(v) for v in groups.values())}건",
+             "각 상품의 폴더 하나에만 사진을 넣으면 같은 상품의 다른 주문에 자동 복사됩니다.", ""]
+    for name, dirs in sorted(groups.items(), key=lambda x: -len(x[1])):
+        lines.append(f"[{len(dirs)}건] {name}")
+        lines.append(f"      사진 넣을 폴더: {dirs[0]}")
+    out = BASE / "사진필요목록.txt"
+    out.write_text("\n".join(lines), encoding="utf-8-sig")
+    log(f"사진이 필요한 상품 {len(groups)}종을 '{out.name}' 에 정리했습니다.")
+
+
 def cmd_copy(cfg, args):
     if not cfg["reviews_dir"].exists():
         log("reviews 폴더가 없습니다. 먼저 목록 만들기를 실행하세요.")
@@ -654,6 +677,7 @@ def cmd_copy(cfg, args):
     if cfg.get("auto_text", True):
         fill_missing_texts(cfg)
     copy_same_products(cfg)
+    write_todo(cfg)
 
 
 def cmd_post(cfg, args):
@@ -753,6 +777,7 @@ def cmd_post(cfg, args):
         save_cookies(ctx, cfg)
         ctx.close()
     log(f"끝. 성공 {ok}건 / 실패·건너뜀 {fail}건")
+    write_todo(cfg)
 
 
 def cmd_inspect(cfg, args):
