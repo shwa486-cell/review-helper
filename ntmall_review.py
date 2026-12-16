@@ -72,6 +72,19 @@ def load_config():
     return cfg
 
 
+def apply_account(cfg, account):
+    """계정마다 로그인 정보 / 상품 폴더 / 기록 파일을 따로 쓴다. 1번 계정은 기존 이름 그대로."""
+    global LOG_FILE
+    account = str(account or "1")
+    sfx = "" if account == "1" else f"_계정{account}"
+    cfg["account"] = account
+    for k in ("reviews_dir", "done_dir", "profile_dir"):
+        cfg[k] = cfg[k].with_name(cfg[k].name + sfx)
+    cfg["todo_path"] = BASE / f"사진필요목록{sfx}.txt"
+    LOG_FILE = BASE / f"실행기록{sfx}.txt"
+    return cfg
+
+
 LOG_FILE = BASE / "실행기록.txt"
 
 
@@ -623,11 +636,20 @@ def copy_same_products(cfg):
         key = re.sub(r"\s+", "", info.get("product", ""))
         if key:
             groups.setdefault(key, []).append(d)
+    # 다른 계정 폴더와 이미 등록 끝난 폴더(reviews_done*)에 있는 같은 상품 사진도 원본으로 쓸 수 있음
+    shared = {}
+    for top in sorted(BASE.glob("reviews*")):
+        if not top.is_dir() or top == rdir:
+            continue
+        for d in sorted(x for x in top.iterdir() if x.is_dir()):
+            info_p = d / "_상품정보.json"
+            if not info_p.exists() or not read_folder(cfg, d)[0]:
+                continue
+            k = re.sub(r"\s+", "", json.loads(info_p.read_text(encoding="utf-8")).get("product", ""))
+            shared.setdefault(k, d)
     copied = 0
     for key, dirs in groups.items():
-        if len(dirs) < 2:
-            continue
-        src = next((d for d in dirs if read_folder(cfg, d)[0]), None)
+        src = next((d for d in dirs if read_folder(cfg, d)[0]), None) or shared.get(key)
         if not src:
             continue
         files = [f for f in src.iterdir() if f.suffix.lower() in IMG_EXT or f.name == "review.txt"]
@@ -643,7 +665,8 @@ def copy_same_products(cfg):
             copied += 1
             n += 1
         if n:
-            log(f"  {src.name} → 같은 상품 {n}개 주문에 복사")
+            where = "" if src.parent == rdir else f" ({src.parent.name} 에서)"
+            log(f"  {src.name}{where} → 같은 상품 {n}개 주문에 복사")
     log(f"같은 상품 복사 완료: 비어 있던 폴더 {copied}개를 채웠습니다.")
     return copied
 
@@ -665,7 +688,7 @@ def write_todo(cfg):
     for name, dirs in sorted(groups.items(), key=lambda x: -len(x[1])):
         lines.append(f"[{len(dirs)}건] {name}")
         lines.append(f"      사진 넣을 폴더: {dirs[0]}")
-    out = BASE / "사진필요목록.txt"
+    out = cfg.get("todo_path") or BASE / "사진필요목록.txt"
     out.write_text("\n".join(lines), encoding="utf-8-sig")
     log(f"사진이 필요한 상품 {len(groups)}종을 '{out.name}' 에 정리했습니다.")
 
@@ -803,14 +826,32 @@ def cmd_inspect(cfg, args):
     log(f"'{out.name}' 폴더의 파일(list.html, modal.html, png)을 개발자에게 보내 주세요.")
 
 
+def make_account_bats():
+    """실행_계정2~4.bat 이 없으면 만들어 둔다."""
+    for n in (2, 3, 4):
+        p = BASE / f"실행_계정{n}.bat"
+        if p.exists():
+            continue
+        lines = ["@echo off", "chcp 65001 >nul", 'cd /d "%~dp0"', f"title 쇼핑엔티 리뷰 - 계정 {n}",
+                 "if not exist .venv\\Scripts\\python.exe (",
+                 "  echo 먼저 실행.bat 을 한 번 실행해서 설치를 끝내 주세요.", "  pause & exit /b", ")",
+                 ".venv\\Scripts\\python updater.py",
+                 f"echo 계정 {n} 으로 진행합니다. 처음이면 로그인 화면에서 계정 {n} 아이디로 로그인하세요.",
+                 f".venv\\Scripts\\python ntmall_review.py --account {n} auto", "echo.",
+                 f"echo 끝났습니다. 사진필요목록_계정{n} 에 있는 폴더에 사진을 넣고 다시 실행_계정{n}.bat 을 누르세요.",
+                 "pause"]
+        p.write_bytes(("\r\n".join(lines) + "\r\n").encode("utf-8"))
+
+
 def cmd_auto(cfg, args):
     """실행.bat: 목록 갱신 → 후기 작성 → 같은 상품 복사 → 준비된 것 전부 등록 → 사진필요목록 열기"""
+    make_account_bats()
     log("1/3 작성 가능한 상품 목록 갱신")
     cmd_list(cfg, argparse.Namespace(headless=False))
     log("2/3 후기 작성 · 같은 상품 복사 · 등록")
     cmd_post(cfg, argparse.Namespace(dry_run=False, limit=100000, headless=False, stop_on_error=False))
     log("3/3 사진이 필요한 상품 목록 열기")
-    todo = BASE / "사진필요목록.txt"
+    todo = cfg.get("todo_path") or BASE / "사진필요목록.txt"
     if todo.exists() and sys.platform == "win32":
         os.startfile(str(todo))
         os.startfile(str(cfg["reviews_dir"]))
@@ -818,6 +859,7 @@ def cmd_auto(cfg, args):
 
 def main():
     ap = argparse.ArgumentParser(description="쇼핑엔티몰 포토상품평 자동 등록")
+    ap.add_argument("--account", default="1", help="계정 번호 (1~4)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("login", help="브라우저 열어서 로그인 (최초 1회)")
     s = sub.add_parser("list", help="작성 가능한 상품 폴더 만들기")
@@ -831,9 +873,9 @@ def main():
     sub.add_parser("copy", help="같은 상품의 다른 주문 폴더로 사진/후기 복사")
     sub.add_parser("auto", help="전부 자동 (실행.bat)")
     args = ap.parse_args()
+    cfg = apply_account(load_config(), args.account)
     LOG_FILE.write_text("", encoding="utf-8")
-    log(f"실행: {args.cmd} / 프로그램 위치: {BASE}")
-    cfg = load_config()
+    log(f"실행: {args.cmd} / 계정 {cfg['account']} / 프로그램 위치: {BASE}")
     log(f"상품 폴더 위치: {cfg['reviews_dir']}")
     try:
         {"login": cmd_login, "list": cmd_list, "post": cmd_post, "inspect": cmd_inspect, "copy": cmd_copy, "auto": cmd_auto}[args.cmd](cfg, args)
