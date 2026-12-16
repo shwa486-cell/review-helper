@@ -70,8 +70,17 @@ def load_config():
     return cfg
 
 
+LOG_FILE = BASE / "실행기록.txt"
+
+
 def log(msg):
-    print(time.strftime("[%H:%M:%S] ") + msg, flush=True)
+    line = time.strftime("[%H:%M:%S] ") + msg
+    print(line, flush=True)
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
 
 
 def safe_name(s, n=40):
@@ -510,7 +519,11 @@ def cmd_list(cfg, args):
     seen = set()
     lines = ["순번\t남은기한\t주문번호\t상품명\t폴더"]
     for i, it in enumerate(sorted(items, key=lambda x: (x["d_day"] is None, x["d_day"] or 0)), 1):
-        d = write_folder(cfg, it)
+        try:
+            d = write_folder(cfg, it)
+        except Exception as e:
+            log(f"  폴더 만들기 실패: {item_key(it)} ({e})")
+            continue
         key = d.name
         dup = " (중복 이름!)" if key in seen else ""
         seen.add(key)
@@ -518,7 +531,7 @@ def cmd_list(cfg, args):
         lines.append(f"{i}\t{dd}\t{it['order_no']}\t{it['product']}\t{key}{dup}")
     out = BASE / "작성가능목록.tsv"
     out.write_text("\n".join(lines), encoding="utf-8-sig")
-    log(f"{len(items)}개 상품 폴더를 '{cfg['reviews_dir'].name}' 에 만들었습니다. 목록: {out.name}")
+    log(f"{len(items)}개 상품 폴더를 만들었습니다: {cfg['reviews_dir']}")
     log("각 폴더에 사진과 review.txt 를 넣은 뒤 'post' 를 실행하세요.")
 
 
@@ -667,8 +680,19 @@ def main():
     s.add_argument("--stop-on-error", action="store_true")
     sub.add_parser("inspect", help="화면 구조 저장 (문제 해결용)")
     args = ap.parse_args()
+    LOG_FILE.write_text("", encoding="utf-8")
+    log(f"실행: {args.cmd} / 프로그램 위치: {BASE}")
     cfg = load_config()
-    {"login": cmd_login, "list": cmd_list, "post": cmd_post, "inspect": cmd_inspect}[args.cmd](cfg, args)
+    log(f"상품 폴더 위치: {cfg['reviews_dir']}")
+    try:
+        {"login": cmd_login, "list": cmd_list, "post": cmd_post, "inspect": cmd_inspect}[args.cmd](cfg, args)
+    except SystemExit:
+        raise
+    except BaseException:
+        import traceback
+        log("오류로 멈췄습니다:\n" + traceback.format_exc())
+        log("'실행기록.txt' 파일을 보내 주세요.")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

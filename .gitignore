@@ -6,3 +6,4 @@ inspect/
 *.tsv
 __pycache__/
 .venv/
+실행기록.txt
