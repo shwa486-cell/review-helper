@@ -803,6 +803,19 @@ def cmd_inspect(cfg, args):
     log(f"'{out.name}' 폴더의 파일(list.html, modal.html, png)을 개발자에게 보내 주세요.")
 
 
+def cmd_auto(cfg, args):
+    """실행.bat: 목록 갱신 → 후기 작성 → 같은 상품 복사 → 준비된 것 전부 등록 → 사진필요목록 열기"""
+    log("1/3 작성 가능한 상품 목록 갱신")
+    cmd_list(cfg, argparse.Namespace(headless=False))
+    log("2/3 후기 작성 · 같은 상품 복사 · 등록")
+    cmd_post(cfg, argparse.Namespace(dry_run=False, limit=100000, headless=False, stop_on_error=False))
+    log("3/3 사진이 필요한 상품 목록 열기")
+    todo = BASE / "사진필요목록.txt"
+    if todo.exists() and sys.platform == "win32":
+        os.startfile(str(todo))
+        os.startfile(str(cfg["reviews_dir"]))
+
+
 def main():
     ap = argparse.ArgumentParser(description="쇼핑엔티몰 포토상품평 자동 등록")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -816,13 +829,14 @@ def main():
     s.add_argument("--stop-on-error", action="store_true")
     sub.add_parser("inspect", help="화면 구조 저장 (문제 해결용)")
     sub.add_parser("copy", help="같은 상품의 다른 주문 폴더로 사진/후기 복사")
+    sub.add_parser("auto", help="전부 자동 (실행.bat)")
     args = ap.parse_args()
     LOG_FILE.write_text("", encoding="utf-8")
     log(f"실행: {args.cmd} / 프로그램 위치: {BASE}")
     cfg = load_config()
     log(f"상품 폴더 위치: {cfg['reviews_dir']}")
     try:
-        {"login": cmd_login, "list": cmd_list, "post": cmd_post, "inspect": cmd_inspect, "copy": cmd_copy}[args.cmd](cfg, args)
+        {"login": cmd_login, "list": cmd_list, "post": cmd_post, "inspect": cmd_inspect, "copy": cmd_copy, "auto": cmd_auto}[args.cmd](cfg, args)
     except SystemExit:
         raise
     except BaseException:
