@@ -1,0 +1,546 @@
+# -*- coding: utf-8 -*-
+"""
+쇼핑엔티몰 포토상품평 자동 등록 도구
+
+사용법:
+  python ntmall_review.py login     # 브라우저를 열어 직접 로그인 (최초 1회)
+  python ntmall_review.py list      # 작성 가능한 상품 목록 → reviews/ 폴더 생성
+  python ntmall_review.py post      # 준비된 폴더의 사진/글로 상품평 자동 등록
+  python ntmall_review.py post --dry-run   # 등록 버튼은 누르지 않고 입력까지만
+  python ntmall_review.py inspect   # 화면 구조(HTML) 저장 - 문제 생길 때 사용
+"""
+import argparse
+import json
+import os
+import random
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
+
+BASE = Path(__file__).resolve().parent
+CONFIG_PATH = BASE / "config.json"
+IMG_EXT = {".jpg", ".jpeg", ".png"}
+
+DEFAULT_CONFIG = {
+    "list_url": "https://www.shoppingntmall.com/mypage/goodsgdas/list",
+    "reviews_dir": "reviews",
+    "done_dir": "reviews_done",
+    "profile_dir": "browser_profile",
+    "browser_channel": "chrome",
+    "default_rating": 5,
+    "min_text_length": 50,
+    "max_text_length": 300,
+    "max_photos": 3,
+    "max_photo_mb": 10,
+    "delay_seconds": [8, 15],
+    "max_posts_per_run": 30,
+    "write_button_text": "상품평작성",
+    "modal_title_text": "상품평 작성하기",
+    "submit_button_texts": ["등록하기", "등록", "작성완료", "작성하기", "저장", "확인"],
+    "selectors": {
+        "modal": "",
+        "star": "",
+        "file_input": "",
+        "textarea": "",
+        "submit": "",
+    },
+}
+
+
+# ----------------------------------------------------------------- 설정 / 유틸
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    if CONFIG_PATH.exists():
+        user = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        for k, v in user.items():
+            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
+    for k in ("reviews_dir", "done_dir", "profile_dir"):
+        p = Path(cfg[k])
+        cfg[k] = p if p.is_absolute() else BASE / p
+    return cfg
+
+
+def log(msg):
+    print(time.strftime("[%H:%M:%S] ") + msg, flush=True)
+
+
+def safe_name(s, n=40):
+    s = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", s).strip()
+    s = re.sub(r"\s+", " ", s)
+    return s[:n].strip() or "상품"
+
+
+def open_browser(p, cfg, headless=False):
+    kwargs = dict(
+        user_data_dir=str(cfg["profile_dir"]),
+        headless=headless,
+        viewport={"width": 1280, "height": 900},
+        locale="ko-KR",
+    )
+    exe = os.environ.get("NTMALL_BROWSER_PATH")
+    if exe:
+        kwargs["executable_path"] = exe
+    elif cfg.get("browser_channel"):
+        kwargs["channel"] = cfg["browser_channel"]
+    try:
+        ctx = p.chromium.launch_persistent_context(**kwargs)
+    except Exception as e:
+        if "channel" in kwargs:
+            log(f"크롬 실행 실패({e.__class__.__name__}), 기본 Chromium으로 재시도합니다.")
+            kwargs.pop("channel")
+            ctx = p.chromium.launch_persistent_context(**kwargs)
+        else:
+            raise
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
+    page.set_default_timeout(15000)
+    return ctx, page
+
+
+def is_login_page(page):
+    url = page.url.lower()
+    return "login" in url or page.locator("input[type=password]").count() > 0
+
+
+def goto_list(page, cfg):
+    page.goto(cfg["list_url"], wait_until="domcontentloaded")
+    try:
+        page.wait_for_load_state("networkidle", timeout=10000)
+    except PWTimeout:
+        pass
+    if is_login_page(page):
+        log("로그인이 필요합니다. 먼저 'python ntmall_review.py login' 을 실행하세요.")
+        sys.exit(1)
+
+
+# ----------------------------------------------------------------- 목록 수집
+# '상품평작성' 버튼마다, 버튼이 하나만 들어있는 가장 큰 부모 요소를 상품 카드로 본다.
+COLLECT_JS = r"""
+(btnText) => {
+  const norm = s => (s || '').replace(/\s+/g, '');
+  const isBtn = el => norm(el.innerText) === norm(btnText);
+  const all = Array.from(document.querySelectorAll('a,button,span,div,input'))
+    .filter(el => el.offsetParent !== null)
+    .filter(el => el.tagName === 'INPUT' ? norm(el.value) === norm(btnText) : isBtn(el));
+  // 중첩된 요소 중 가장 안쪽만 사용
+  const btns = all.filter(el => !all.some(o => o !== el && el.contains(o)));
+  const countBtns = node => btns.filter(b => node.contains(b)).length;
+  return btns.map((b, i) => {
+    let card = b;
+    while (card.parentElement && card.parentElement !== document.body
+           && countBtns(card.parentElement) === 1) {
+      card = card.parentElement;
+    }
+    b.setAttribute('data-ntm-idx', String(i));
+    const text = card.innerText || '';
+    const links = Array.from(card.querySelectorAll('a'))
+      .map(a => (a.innerText || '').trim()).filter(t => t.length > 4 && norm(t) !== norm(btnText));
+    const imgs = Array.from(card.querySelectorAll('img')).map(im => im.alt || '').filter(Boolean);
+    return {idx: i, text, links, imgs};
+  });
+}
+"""
+
+
+def parse_item(raw):
+    text = raw["text"]
+    order = re.search(r"주문\s*번호\s*[:：]?\s*([0-9A-Za-z\-]+)", text)
+    dday = re.search(r"D\s*-\s*(\d+)", text)
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    skip = re.compile(r"(주문\s*번호|배송|작성기한|상품평작성|최대|적립|D-\d|^\d[\d,]*원?$)")
+    name = ""
+    cands = raw["links"] + raw["imgs"] + [l for l in lines if not skip.search(l)]
+    if cands:
+        name = max(cands, key=len)
+    return {
+        "order_no": order.group(1) if order else "",
+        "product": name,
+        "d_day": int(dday.group(1)) if dday else None,
+    }
+
+
+def scroll_all(page, cfg):
+    """무한 스크롤 / '더보기' 버튼으로 전체 목록 로드."""
+    last = -1
+    for _ in range(60):
+        n = page.get_by_text(cfg["write_button_text"], exact=True).count()
+        if n == last:
+            more = page.get_by_text(re.compile(r"^\s*더\s*보기")).first
+            if more.count() and more.is_visible():
+                more.click()
+                page.wait_for_timeout(1200)
+                continue
+            break
+        last = n
+        page.mouse.wheel(0, 20000)
+        page.wait_for_timeout(1200)
+
+
+def collect_items(page, cfg):
+    scroll_all(page, cfg)
+    raws = page.evaluate(COLLECT_JS, cfg["write_button_text"])
+    items = []
+    for r in raws:
+        it = parse_item(r)
+        it["idx"] = r["idx"]
+        items.append(it)
+    return items
+
+
+def item_key(it):
+    return f"{it['order_no']}_{safe_name(it['product'])}" if it["order_no"] else safe_name(it["product"])
+
+
+# ----------------------------------------------------------------- 폴더
+README_TXT = """이 폴더에 아래 파일을 넣으면 'post' 실행 시 자동 등록됩니다.
+
+  - 사진: jpg / jpeg / png, 1~{max_photos}장, 장당 {max_mb}MB 이하 (파일 이름 순서대로 첨부)
+  - review.txt: 상품평 내용 ({min_len}자 이상 {max_len}자 이하)
+      첫 줄에 '별점: 4' 처럼 쓰면 별점 지정 (없으면 {rating}점)
+
+예시 review.txt
+--------------------
+별점: 5
+배송도 빠르고 사이즈도 딱 맞아요. 원단이 생각보다 도톰해서 겨울에 입기 좋습니다. 세탁 후에도 줄어들지 않았어요.
+--------------------
+"""
+
+
+def write_folder(cfg, it):
+    d = cfg["reviews_dir"] / item_key(it)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "_상품정보.json").write_text(json.dumps(it, ensure_ascii=False, indent=2), encoding="utf-8")
+    guide = d / "_작성방법.txt"
+    if not guide.exists():
+        guide.write_text(README_TXT.format(
+            max_photos=cfg["max_photos"], max_mb=cfg["max_photo_mb"],
+            min_len=cfg["min_text_length"], max_len=cfg["max_text_length"],
+            rating=cfg["default_rating"]), encoding="utf-8")
+    return d
+
+
+def read_folder(cfg, d):
+    """준비 완료된 폴더면 (info, rating, text, photos) 반환, 아니면 (None, 이유)."""
+    info_p = d / "_상품정보.json"
+    if not info_p.exists():
+        return None, "_상품정보.json 없음 (list 를 다시 실행하세요)"
+    info = json.loads(info_p.read_text(encoding="utf-8"))
+    photos = sorted([p for p in d.iterdir() if p.suffix.lower() in IMG_EXT])
+    rv = d / "review.txt"
+    if not photos and not rv.exists():
+        return None, "비어 있음"
+    if not photos:
+        return None, "사진 없음"
+    if not rv.exists():
+        return None, "review.txt 없음"
+    big = [p.name for p in photos if p.stat().st_size > cfg["max_photo_mb"] * 1024 * 1024]
+    if big:
+        return None, f"{cfg['max_photo_mb']}MB 초과 사진: {', '.join(big)}"
+    raw = rv.read_text(encoding="utf-8-sig").strip()
+    rating = cfg["default_rating"]
+    m = re.match(r"^\s*별점\s*[:=：]?\s*([1-5])\s*\n", raw + "\n")
+    if m:
+        rating = int(m.group(1))
+        raw = raw[m.end():].strip() if m.end() <= len(raw) else ""
+    text = raw
+    if len(text) < cfg["min_text_length"]:
+        return None, f"글자수 부족 ({len(text)}/{cfg['min_text_length']}자)"
+    if len(text) > cfg["max_text_length"]:
+        return None, f"글자수 초과 ({len(text)}/{cfg['max_text_length']}자)"
+    return (info, rating, text, photos[: cfg["max_photos"]]), None
+
+
+# ----------------------------------------------------------------- 작성 모달
+def find_modal(page, cfg):
+    sel = cfg["selectors"].get("modal")
+    if sel:
+        m = page.locator(sel).filter(visible=True).last
+        m.wait_for(state="visible")
+        return m
+    title = page.get_by_text(cfg["modal_title_text"], exact=False).filter(visible=True).last
+    title.wait_for(state="visible")
+    # 제목에서 위로 올라가며 textarea 와 file input 이 모두 들어있는 요소 = 모달
+    handle = title.evaluate_handle(
+        """el => { let n = el;
+             while (n && !(n.querySelector('textarea') && n.querySelector('input[type=file]')))
+               n = n.parentElement;
+             if (n) n.setAttribute('data-ntm-modal', '1');
+             return n; }""")
+    if not handle or handle.json_value() is None:
+        raise RuntimeError("작성 창에서 사진 첨부칸/글 입력칸을 찾지 못했습니다. inspect 결과를 확인하세요.")
+    return page.locator("[data-ntm-modal='1']").last
+
+
+def set_rating(page, modal, cfg, rating):
+    sel = cfg["selectors"].get("star")
+    if sel:
+        stars = modal.locator(sel)
+    else:
+        stars = None
+        for cand in ["[class*=star] input[type=radio]", "input[type=radio][name*=star]",
+                     "input[type=radio][name*=score]", "[class*=star] button", "[class*=star] a",
+                     "[class*=star] label", "[class*=star] span", "[class*=star] i",
+                     "[class*=star] img", "[class*=Star]"]:
+            loc = modal.locator(cand)
+            if loc.count() == 5:
+                stars = loc
+                break
+    if stars is None or stars.count() < rating:
+        # 대체: '0 / 5' 위쪽 별 줄을 좌표로 클릭
+        score = modal.get_by_text(re.compile(r"^\s*\d\s*/\s*5\s*$")).first
+        box = score.bounding_box() if score.count() else None
+        if not box:
+            raise RuntimeError("별점 영역을 찾지 못했습니다. config.json 의 selectors.star 를 지정하세요.")
+        # 화면상 별 5개는 점수 텍스트 바로 위, 가운데 정렬 / 대략 별 간격 20px
+        y = box["y"] - 18
+        cx = box["x"] + box["width"] / 2
+        x = cx + (rating - 3) * 20
+        page.mouse.click(x, y)
+    else:
+        target = stars.nth(rating - 1)
+        try:
+            target.click()
+        except Exception:
+            target.click(force=True)
+    page.wait_for_timeout(300)
+    score = modal.get_by_text(re.compile(r"^\s*\d\s*/\s*5\s*$")).first
+    if score.count():
+        got = re.match(r"\s*(\d)", score.inner_text()).group(1)
+        if int(got) != rating:
+            raise RuntimeError(f"별점이 {rating}점이 아니라 {got}점으로 선택됨. selectors.star 를 지정하세요.")
+
+
+def upload_photos(page, modal, cfg, photos):
+    sel = cfg["selectors"].get("file_input") or "input[type=file]"
+    inputs = modal.locator(sel)
+    if inputs.count() == 0:
+        raise RuntimeError("사진 첨부칸(input[type=file])을 찾지 못했습니다.")
+    multiple = inputs.first.get_attribute("multiple") is not None
+    if multiple:
+        inputs.first.set_input_files([str(p) for p in photos])
+    else:
+        for i, ph in enumerate(photos):
+            cur = modal.locator(sel)
+            # 첨부 후 새 input 이 생기는 구조 / 하나를 계속 쓰는 구조 모두 대응
+            target = cur.nth(i) if cur.count() > i else cur.last
+            target.set_input_files(str(ph))
+            page.wait_for_timeout(1200)
+    page.wait_for_timeout(1500)
+
+
+def fill_text(modal, cfg, text):
+    sel = cfg["selectors"].get("textarea") or "textarea"
+    ta = modal.locator(sel).first
+    ta.click()
+    ta.fill("")
+    ta.type(text, delay=5)  # keyup 이벤트로 글자수 카운터가 갱신되도록 실제 타이핑
+
+
+def click_submit(page, modal, cfg):
+    sel = cfg["selectors"].get("submit")
+    if sel:
+        modal.locator(sel).first.click()
+        return
+    btns = modal.locator("button, a, input[type=button], input[type=submit]").filter(visible=True)
+    for want in cfg["submit_button_texts"]:
+        for i in range(btns.count()):
+            b = btns.nth(i)
+            t = (b.inner_text() or b.get_attribute("value") or "").strip().replace(" ", "")
+            if t == want.replace(" ", ""):
+                b.scroll_into_view_if_needed()
+                b.click()
+                return
+    raise RuntimeError("등록 버튼을 찾지 못했습니다. config.json 의 selectors.submit 을 지정하세요.")
+
+
+# ----------------------------------------------------------------- 명령
+def cmd_login(cfg, args):
+    with sync_playwright() as p:
+        ctx, page = open_browser(p, cfg)
+        page.goto(cfg["list_url"])
+        log("열린 브라우저에서 쇼핑엔티몰에 로그인하세요.")
+        log("로그인 후 '상품평' 목록 화면이 보이면 이 창에서 Enter 를 누르세요.")
+        input()
+        goto_list(page, cfg)
+        n = page.get_by_text(cfg["write_button_text"], exact=True).count()
+        log(f"로그인 확인 완료. (지금 화면의 작성 가능 버튼 {n}개)")
+        ctx.close()
+
+
+def cmd_list(cfg, args):
+    cfg["reviews_dir"].mkdir(exist_ok=True)
+    with sync_playwright() as p:
+        ctx, page = open_browser(p, cfg, headless=args.headless)
+        goto_list(page, cfg)
+        items = collect_items(page, cfg)
+        ctx.close()
+    if not items:
+        log("작성 가능한 상품이 없거나 버튼을 찾지 못했습니다. (inspect 로 확인)")
+        return
+    seen = set()
+    lines = ["순번\t남은기한\t주문번호\t상품명\t폴더"]
+    for i, it in enumerate(sorted(items, key=lambda x: (x["d_day"] is None, x["d_day"] or 0)), 1):
+        d = write_folder(cfg, it)
+        key = d.name
+        dup = " (중복 이름!)" if key in seen else ""
+        seen.add(key)
+        dd = f"D-{it['d_day']}" if it["d_day"] is not None else "-"
+        lines.append(f"{i}\t{dd}\t{it['order_no']}\t{it['product']}\t{key}{dup}")
+    out = BASE / "작성가능목록.tsv"
+    out.write_text("\n".join(lines), encoding="utf-8-sig")
+    log(f"{len(items)}개 상품 폴더를 '{cfg['reviews_dir'].name}' 에 만들었습니다. 목록: {out.name}")
+    log("각 폴더에 사진과 review.txt 를 넣은 뒤 'post' 를 실행하세요.")
+
+
+def match_index(items, info):
+    def norm(s):
+        return re.sub(r"\s+", "", s or "")
+    for it in items:
+        if info.get("order_no") and it["order_no"] != info["order_no"]:
+            continue
+        if norm(it["product"]) == norm(info["product"]):
+            return it["idx"]
+    for it in items:  # 주문번호만 맞고 상품명이 약간 다를 때
+        if info.get("order_no") and it["order_no"] == info["order_no"] \
+           and norm(info["product"])[:10] in norm(it["product"]):
+            return it["idx"]
+    return None
+
+
+def cmd_post(cfg, args):
+    rdir = cfg["reviews_dir"]
+    if not rdir.exists():
+        log("reviews 폴더가 없습니다. 먼저 'list' 를 실행하세요.")
+        return
+    ready, skipped = [], []
+    for d in sorted(x for x in rdir.iterdir() if x.is_dir()):
+        data, why = read_folder(cfg, d)
+        if data:
+            ready.append((d, data))
+        elif why != "비어 있음":
+            skipped.append((d.name, why))
+    for name, why in skipped:
+        log(f"건너뜀: {name} - {why}")
+    limit = args.limit or cfg["max_posts_per_run"]
+    ready = ready[:limit]
+    log(f"등록 대상 {len(ready)}건" + (" (dry-run: 등록 버튼은 누르지 않음)" if args.dry_run else ""))
+    if not ready:
+        return
+
+    cfg["done_dir"].mkdir(exist_ok=True)
+    ok = fail = 0
+    with sync_playwright() as p:
+        ctx, page = open_browser(p, cfg, headless=args.headless)
+        dialogs = []
+
+        def on_dialog(dlg):
+            dialogs.append(dlg.message)
+            log(f"  알림창: {dlg.message}")
+            dlg.accept()
+        page.on("dialog", on_dialog)
+
+        for n, (d, (info, rating, text, photos)) in enumerate(ready, 1):
+            log(f"({n}/{len(ready)}) {info['product']} [주문 {info['order_no']}] 별점 {rating}, 사진 {len(photos)}장, {len(text)}자")
+            try:
+                goto_list(page, cfg)
+                items = collect_items(page, cfg)
+                idx = match_index(items, info)
+                if idx is None:
+                    log("  목록에서 찾을 수 없음 (이미 작성했거나 기한 만료) → 건너뜀")
+                    fail += 1
+                    continue
+                btn = page.locator(f"[data-ntm-idx='{idx}']")
+                btn.scroll_into_view_if_needed()
+                btn.click()
+                modal = find_modal(page, cfg)
+                set_rating(page, modal, cfg, rating)
+                upload_photos(page, modal, cfg, photos)
+                fill_text(modal, cfg, text)
+                if args.dry_run:
+                    shot = BASE / f"dryrun_{n}.png"
+                    page.screenshot(path=str(shot))
+                    log(f"  입력 완료 (dry-run). 화면 저장: {shot.name}")
+                    ok += 1
+                    continue
+                dialogs.clear()
+                click_submit(page, modal, cfg)
+                page.wait_for_timeout(3000)
+                bad = [m for m in dialogs if re.search(r"(실패|오류|입력|선택|첨부해|이상)", m)
+                       and not re.search(r"(완료|등록되었|적립)", m)]
+                if bad:
+                    raise RuntimeError("사이트 오류 메시지: " + " / ".join(bad))
+                if page.locator("[data-ntm-modal='1']").filter(visible=True).count():
+                    raise RuntimeError("등록 후에도 작성 창이 닫히지 않았습니다.")
+                shutil.move(str(d), str(cfg["done_dir"] / d.name))
+                log("  등록 완료 → reviews_done 으로 이동")
+                ok += 1
+            except Exception as e:
+                fail += 1
+                shot = BASE / f"error_{n}.png"
+                try:
+                    page.screenshot(path=str(shot))
+                except Exception:
+                    pass
+                log(f"  실패: {e}  (화면: {shot.name})")
+                if args.stop_on_error:
+                    break
+            if n < len(ready):
+                wait = random.uniform(*cfg["delay_seconds"])
+                log(f"  {wait:.0f}초 대기")
+                time.sleep(wait)
+        ctx.close()
+    log(f"끝. 성공 {ok}건 / 실패·건너뜀 {fail}건")
+
+
+def cmd_inspect(cfg, args):
+    out = BASE / "inspect"
+    out.mkdir(exist_ok=True)
+    with sync_playwright() as p:
+        ctx, page = open_browser(p, cfg)
+        goto_list(page, cfg)
+        scroll_all(page, cfg)
+        (out / "list.html").write_text(page.content(), encoding="utf-8")
+        page.screenshot(path=str(out / "list.png"), full_page=True)
+        items = collect_items(page, cfg)
+        (out / "items.json").write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        log(f"목록 저장 ({len(items)}개 인식)")
+        if items:
+            page.locator("[data-ntm-idx='0']").click()
+            page.wait_for_timeout(2500)
+            (out / "modal.html").write_text(page.content(), encoding="utf-8")
+            page.screenshot(path=str(out / "modal.png"))
+            log("작성 창 저장")
+        ctx.close()
+    log(f"'{out.name}' 폴더의 파일(list.html, modal.html, png)을 개발자에게 보내 주세요.")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="쇼핑엔티몰 포토상품평 자동 등록")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("login", help="브라우저 열어서 로그인 (최초 1회)")
+    s = sub.add_parser("list", help="작성 가능한 상품 폴더 만들기")
+    s.add_argument("--headless", action="store_true")
+    s = sub.add_parser("post", help="준비된 상품평 자동 등록")
+    s.add_argument("--dry-run", action="store_true", help="등록 버튼은 누르지 않음")
+    s.add_argument("--limit", type=int, default=0, help="이번에 등록할 최대 건수")
+    s.add_argument("--headless", action="store_true")
+    s.add_argument("--stop-on-error", action="store_true")
+    sub.add_parser("inspect", help="화면 구조 저장 (문제 해결용)")
+    args = ap.parse_args()
+    cfg = load_config()
+    {"login": cmd_login, "list": cmd_list, "post": cmd_post, "inspect": cmd_inspect}[args.cmd](cfg, args)
+
+
+if __name__ == "__main__":
+    if sys.platform == "win32":
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+    main()

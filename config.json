@@ -1,0 +1,34 @@
+{
+  "list_url": "https://www.shoppingntmall.com/mypage/goodsgdas/list",
+  "reviews_dir": "reviews",
+  "done_dir": "reviews_done",
+  "profile_dir": "browser_profile",
+  "browser_channel": "chrome",
+  "default_rating": 5,
+  "min_text_length": 50,
+  "max_text_length": 300,
+  "max_photos": 3,
+  "max_photo_mb": 10,
+  "delay_seconds": [
+    8,
+    15
+  ],
+  "max_posts_per_run": 30,
+  "write_button_text": "상품평작성",
+  "modal_title_text": "상품평 작성하기",
+  "submit_button_texts": [
+    "등록하기",
+    "등록",
+    "작성완료",
+    "작성하기",
+    "저장",
+    "확인"
+  ],
+  "selectors": {
+    "modal": "",
+    "star": "",
+    "file_input": "",
+    "textarea": "",
+    "submit": ""
+  }
+}
