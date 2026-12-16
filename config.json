@@ -25,10 +25,13 @@
     "확인"
   ],
   "selectors": {
-    "modal": "",
-    "star": "",
-    "file_input": "",
-    "textarea": "",
-    "submit": ""
-  }
+    "modal": "#goodsDetailGdasPop",
+    "star": ".ipt-star .star label",
+    "file_input": ".file-list input[type=file]",
+    "textarea": "#goodsReview",
+    "submit": "#saveReview",
+    "confirm": "#commentConfirmPop .btn-area button:not(.outline-black)",
+    "score": "#evalScr"
+  },
+  "max_pages": 30
 }

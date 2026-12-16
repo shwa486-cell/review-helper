@@ -42,12 +42,15 @@ DEFAULT_CONFIG = {
     "modal_title_text": "상품평 작성하기",
     "submit_button_texts": ["등록하기", "등록", "작성완료", "작성하기", "저장", "확인"],
     "selectors": {
-        "modal": "",
-        "star": "",
-        "file_input": "",
-        "textarea": "",
-        "submit": "",
+        "modal": "#goodsDetailGdasPop",
+        "star": ".ipt-star .star label",
+        "file_input": ".file-list input[type=file]",
+        "textarea": "#goodsReview",
+        "submit": "#saveReview",
+        "confirm": "#commentConfirmPop .btn-area button:not(.outline-black)",
+        "score": "#evalScr",
     },
+    "max_pages": 30,
 }
 
 
@@ -58,7 +61,7 @@ def load_config():
         user = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         for k, v in user.items():
             if isinstance(v, dict) and isinstance(cfg.get(k), dict):
-                cfg[k].update(v)
+                cfg[k].update({kk: vv for kk, vv in v.items() if vv not in ("", None)})
             else:
                 cfg[k] = v
     for k in ("reviews_dir", "done_dir", "profile_dir"):
@@ -172,12 +175,12 @@ COLLECT_JS = r"""
 (btnText) => {
   const norm = s => (s || '').replace(/\s+/g, '');
   const want = norm(btnText);
-  const ok = t => { t = norm(t); return t === want || t === want + '하기'; };
+  const ok = t => norm(t) === want;
   const isBtn = el => ok(el.innerText);
   const all = Array.from(document.querySelectorAll('a,button,span,div,input'))
     .filter(el => el.offsetParent !== null)
     .filter(el => el.tagName === 'INPUT' ? ok(el.value) : isBtn(el))
-    .filter(el => !el.closest('[data-ntm-modal]'));
+    .filter(el => !el.closest('[data-ntm-modal], .pop-wrap, [role=dialog]'));
   // 중첩된 요소 중 가장 안쪽만 사용
   const btns = all.filter(el => !all.some(o => o !== el && el.contains(o)));
   const countBtns = node => btns.filter(b => node.contains(b)).length;
@@ -192,7 +195,8 @@ COLLECT_JS = r"""
     const links = Array.from(card.querySelectorAll('a'))
       .map(a => (a.innerText || '').trim()).filter(t => t.length > 4 && norm(t) !== norm(btnText));
     const imgs = Array.from(card.querySelectorAll('img')).map(im => im.alt || '').filter(Boolean);
-    return {idx: i, text, links, imgs};
+    const onclick = b.getAttribute('onclick') || '';
+    return {idx: i, text, links, imgs, onclick};
   });
 }
 """
@@ -208,11 +212,29 @@ def parse_item(raw):
     cands = raw["links"] + raw["imgs"] + [l for l in lines if not skip.search(l)]
     if cands:
         name = max(cands, key=len)
-    return {
+    it = {
         "order_no": order.group(1) if order else "",
         "product": name,
         "d_day": int(dday.group(1)) if dday else None,
+        "ord_seq": "",
+        "photo_ok": True,
+        "open_js": "",
     }
+    oc = raw.get("onclick") or ""
+    m = re.search(r"openCommentPop\((.*)\)", oc, re.S)
+    if m:
+        it["open_js"] = "openCommentPop(" + m.group(1) + ")"
+        args = re.findall(r"'((?:[^'\\]|\\.)*)'", m.group(1))
+        # openCommentPop(goodsCode, goodsName, photoCommentYn, imageUrl, imageT, tvYn,
+        #                goodsdtinfo, ordNo, ordSeq, ...)
+        if len(args) >= 9:
+            it["product"] = args[1] or it["product"]
+            it["photo_ok"] = args[2] != "N"
+            it["order_no"] = args[7] or it["order_no"]
+            it["ord_seq"] = args[8]
+            if args[6]:
+                it["option"] = args[6]
+    return it
 
 
 def scroll_all(page, cfg):
@@ -232,8 +254,7 @@ def scroll_all(page, cfg):
         page.wait_for_timeout(1200)
 
 
-def collect_items(page, cfg):
-    scroll_all(page, cfg)
+def collect_page(page, cfg):
     raws = page.evaluate(COLLECT_JS, cfg["write_button_text"])
     items = []
     for r in raws:
@@ -243,8 +264,41 @@ def collect_items(page, cfg):
     return items
 
 
+def has_paging(page):
+    return page.evaluate("typeof selectOrderList === 'function'")
+
+
+def go_page(page, n):
+    page.evaluate("n => selectOrderList('0', String(n))", n)
+    page.wait_for_timeout(1500)
+
+
+def collect_items(page, cfg, all_pages=True):
+    if not all_pages or not has_paging(page):
+        scroll_all(page, cfg)
+        return collect_page(page, cfg)
+    items, seen = [], set()
+    for n in range(1, cfg["max_pages"] + 1):
+        if n > 1:
+            go_page(page, n)
+        cur = collect_page(page, cfg)
+        keys = {(i["order_no"], i["ord_seq"], i["product"]) for i in cur}
+        if not cur or keys <= seen:
+            break
+        for it in cur:
+            it["page"] = n
+        seen |= keys
+        items += cur
+        log(f"  {n}페이지: {len(cur)}개")
+    if has_paging(page):
+        go_page(page, 1)
+    return items
+
+
 def item_key(it):
-    return f"{it['order_no']}_{safe_name(it['product'])}" if it["order_no"] else safe_name(it["product"])
+    seq = it.get("ord_seq") or ""
+    head = it["order_no"] + (f"-{seq}" if seq and seq != "001" else "")
+    return f"{head}_{safe_name(it['product'])}" if head else safe_name(it["product"])
 
 
 # ----------------------------------------------------------------- 폴더
@@ -359,11 +413,13 @@ def set_rating(page, modal, cfg, rating):
         except Exception:
             target.click(force=True)
     page.wait_for_timeout(300)
-    score = modal.get_by_text(re.compile(r"^\s*\d\s*/\s*5\s*$")).first
+    ssel = cfg["selectors"].get("score")
+    score = page.locator(ssel).first if ssel else modal.get_by_text(re.compile(r"^\s*\d\s*/\s*5\s*$")).first
     if score.count():
-        got = re.match(r"\s*(\d)", score.inner_text()).group(1)
-        if int(got) != rating:
-            raise RuntimeError(f"별점이 {rating}점이 아니라 {got}점으로 선택됨. selectors.star 를 지정하세요.")
+        m = re.search(r"\d", score.inner_text())
+        got = int(m.group(0)) if m else 0
+        if got != rating:
+            raise RuntimeError(f"별점이 {rating}점이 아니라 {got}점으로 선택됨.")
 
 
 def upload_photos(page, modal, cfg, photos):
@@ -375,13 +431,11 @@ def upload_photos(page, modal, cfg, photos):
     if multiple:
         inputs.first.set_input_files([str(p) for p in photos])
     else:
-        for i, ph in enumerate(photos):
-            cur = modal.locator(sel)
-            # 첨부 후 새 input 이 생기는 구조 / 하나를 계속 쓰는 구조 모두 대응
-            target = cur.nth(i) if cur.count() > i else cur.last
-            target.set_input_files(str(ph))
-            page.wait_for_timeout(1200)
-    page.wait_for_timeout(1500)
+        for ph in photos:
+            # 사진을 넣을 때마다 새 첨부칸이 뒤에 생기는 구조 → 항상 마지막 칸 사용
+            modal.locator(sel).last.set_input_files(str(ph))
+            page.wait_for_timeout(1500)
+    page.wait_for_timeout(1000)
 
 
 def fill_text(modal, cfg, text):
@@ -395,7 +449,16 @@ def fill_text(modal, cfg, text):
 def click_submit(page, modal, cfg):
     sel = cfg["selectors"].get("submit")
     if sel:
+        modal.locator(sel).first.scroll_into_view_if_needed()
         modal.locator(sel).first.click()
+        csel = cfg["selectors"].get("confirm")
+        if csel:
+            ok = page.locator(csel).filter(visible=True).first
+            try:
+                ok.wait_for(state="visible", timeout=5000)
+            except PWTimeout:
+                raise RuntimeError("'등록하시겠습니까?' 확인창이 뜨지 않았습니다.")
+            ok.click()
         return
     btns = modal.locator("button, a, input[type=button], input[type=submit]").filter(visible=True)
     for want in cfg["submit_button_texts"]:
@@ -510,18 +573,26 @@ def cmd_post(cfg, args):
             log(f"({n}/{len(ready)}) {info['product']} [주문 {info['order_no']}] 별점 {rating}, 사진 {len(photos)}장, {len(text)}자")
             try:
                 goto_list(page, cfg)
-                items = collect_items(page, cfg)
-                idx = match_index(items, info)
-                if idx is None:
-                    log("  목록에서 찾을 수 없음 (이미 작성했거나 기한 만료) → 건너뜀")
-                    fail += 1
-                    continue
-                btn = page.locator(f"[data-ntm-idx='{idx}']")
-                btn.scroll_into_view_if_needed()
-                btn.click()
+                if info.get("open_js"):
+                    # 목록의 '상품평작성' 버튼이 실행하는 것과 같은 함수로 작성 창을 엶
+                    # (상품이 몇 페이지에 있든 상관없음)
+                    page.evaluate(f"() => {{ {info['open_js']}; }}")
+                else:
+                    items = collect_items(page, cfg)
+                    idx = match_index(items, info)
+                    if idx is None:
+                        log("  목록에서 찾을 수 없음 (이미 작성했거나 기한 만료) → 건너뜀")
+                        fail += 1
+                        continue
+                    btn = page.locator(f"[data-ntm-idx='{idx}']")
+                    btn.scroll_into_view_if_needed()
+                    btn.click()
                 modal = find_modal(page, cfg)
                 set_rating(page, modal, cfg, rating)
-                upload_photos(page, modal, cfg, photos)
+                if info.get("photo_ok", True):
+                    upload_photos(page, modal, cfg, photos)
+                else:
+                    log("  이 상품은 사진 첨부가 안 되는 상품입니다 (일반상품평 200원). 글만 등록합니다.")
                 fill_text(modal, cfg, text)
                 if args.dry_run:
                     shot = BASE / f"dryrun_{n}.png"
@@ -536,7 +607,7 @@ def cmd_post(cfg, args):
                        and not re.search(r"(완료|등록되었|적립)", m)]
                 if bad:
                     raise RuntimeError("사이트 오류 메시지: " + " / ".join(bad))
-                if page.locator("[data-ntm-modal='1']").filter(visible=True).count():
+                if modal.is_visible():
                     raise RuntimeError("등록 후에도 작성 창이 닫히지 않았습니다.")
                 shutil.move(str(d), str(cfg["done_dir"] / d.name))
                 log("  등록 완료 → reviews_done 으로 이동")
