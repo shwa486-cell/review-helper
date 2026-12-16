@@ -540,11 +540,54 @@ def cmd_login(cfg, args):
         ctx.close()
 
 
+def member_name(page):
+    try:
+        m = re.search(r"(\S+)님\s*,\s*맞춤", page.inner_text("body"))
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
+
+
+def check_account(page, ctx, cfg, tries=0):
+    """계정 번호마다 처음 로그인한 이름을 기억해 두고, 다른 아이디로 로그인돼 있으면 로그아웃시킨 뒤 다시 로그인 받는다."""
+    me = member_name(page)
+    if not me:
+        return
+    acc = cfg["account"]
+    names = {}
+    for f in BASE.glob("browser_profile*/로그인계정.txt"):
+        a = "1" if f.parent.name == "browser_profile" else f.parent.name.split("_계정")[-1]
+        names[a] = f.read_text(encoding="utf-8").strip()
+    mine = names.get(acc)
+    other = next((a for a, n in names.items() if a != acc and n == me), None)
+    if (mine and mine != me) or (not mine and other):
+        if mine:
+            log(f"지금 '{me}' 님으로 로그인돼 있습니다. 계정 {acc} 은(는) '{mine}' 님 아이디입니다.")
+        else:
+            log(f"지금 '{me}' 님으로 로그인돼 있는데, '{me}' 님은 이미 계정 {other} 입니다.")
+        if tries >= 2:
+            log("계속 다른 아이디로 로그인되어 멈춥니다. 맞는 아이디로 다시 실행해 주세요.")
+            sys.exit(1)
+        log("로그아웃합니다. 뜨는 로그인 화면에서 계정에 맞는 아이디로 로그인하세요.")
+        ctx.clear_cookies()
+        f = cfg["profile_dir"] / "saved_cookies.json"
+        if f.exists():
+            f.unlink()
+        goto_list(page, cfg)
+        return check_account(page, ctx, cfg, tries + 1)
+    if not mine:
+        (cfg["profile_dir"] / "로그인계정.txt").write_text(me, encoding="utf-8")
+        log(f"계정 {acc} = '{me}' 님으로 기억합니다.")
+    else:
+        log(f"계정 {acc}: '{me}' 님 로그인 확인")
+
+
 def cmd_list(cfg, args):
     cfg["reviews_dir"].mkdir(exist_ok=True)
     with sync_playwright() as p:
         ctx, page = open_browser(p, cfg, headless=args.headless)
         goto_list(page, cfg)
+        check_account(page, ctx, cfg)
         items = collect_items(page, cfg)
         if not items:
             out = BASE / "inspect"
@@ -576,6 +619,15 @@ def cmd_list(cfg, args):
         seen.add(key)
         dd = f"D-{it['d_day']}" if it["d_day"] is not None else "-"
         lines.append(f"{i}\t{dd}\t{it['order_no']}\t{it['product']}\t{key}{dup}")
+    removed = 0
+    for d in cfg["reviews_dir"].iterdir():
+        if d.is_dir() and d.name not in seen:
+            has = any(f.suffix.lower() in IMG_EXT or f.name == "review.txt" for f in d.iterdir())
+            if not has:
+                shutil.rmtree(d, ignore_errors=True)
+                removed += 1
+    if removed:
+        log(f"지금 목록에 없는 빈 폴더 {removed}개를 정리했습니다.")
     out = BASE / "작성가능목록.tsv"
     out.write_text("\n".join(lines), encoding="utf-8-sig")
     log(f"{len(items)}개 상품 폴더를 만들었습니다: {cfg['reviews_dir']}")
