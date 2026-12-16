@@ -275,6 +275,38 @@ def collect_page(page, cfg):
     return items
 
 
+FIND_BTN_JS = r"""
+(key) => {
+  const btns = Array.from(document.querySelectorAll('[onclick*="openCommentPop"]'));
+  const b = btns.find(x => (x.getAttribute('onclick') || '').replace(/\s+/g, '').includes(key));
+  if (!b) return false;
+  document.querySelectorAll('[data-ntm-target]').forEach(x => x.removeAttribute('data-ntm-target'));
+  b.setAttribute('data-ntm-target', '1');
+  return true;
+}
+"""
+
+
+def click_order_button(page, cfg, info):
+    """저장해 둔 페이지 근처부터 찾아가며, 주문번호+주문순번이 같은 버튼을 누른다."""
+    key = f"'{info['order_no']}','{info['ord_seq']}'"
+    start = int(info.get("page") or 1)
+    order = list(range(start, 0, -1)) + list(range(start + 1, cfg["max_pages"] + 1))
+    first = True
+    for n in order:
+        if not first or n != 1:
+            go_page(page, n)
+        first = False
+        if page.evaluate(FIND_BTN_JS, key):
+            btn = page.locator("[data-ntm-target='1']")
+            btn.scroll_into_view_if_needed()
+            btn.click()
+            return True
+        if n > start and not page.evaluate("document.querySelectorAll('[onclick*=\"openCommentPop\"]').length"):
+            break
+    return False
+
+
 def has_paging(page):
     return page.evaluate("typeof selectOrderList === 'function'")
 
@@ -663,10 +695,12 @@ def cmd_post(cfg, args):
             log(f"({n}/{len(ready)}) {info['product']} [주문 {info['order_no']}] 별점 {rating}, 사진 {len(photos)}장, {len(text)}자")
             try:
                 goto_list(page, cfg)
-                if info.get("open_js"):
-                    # 목록의 '상품평작성' 버튼이 실행하는 것과 같은 함수로 작성 창을 엶
-                    # (상품이 몇 페이지에 있든 상관없음)
-                    page.evaluate(f"() => {{ {info['open_js']}; }}")
+                if info.get("order_no") and info.get("ord_seq") and has_paging(page):
+                    # 실제 목록에서 그 주문의 '상품평작성' 버튼을 찾아서 직접 누름
+                    if not click_order_button(page, cfg, info):
+                        log("  목록에서 찾을 수 없음 (이미 작성했거나 기한 만료) → 건너뜀")
+                        fail += 1
+                        continue
                 else:
                     items = collect_items(page, cfg)
                     idx = match_index(items, info)
