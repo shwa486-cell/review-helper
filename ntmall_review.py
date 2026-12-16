@@ -631,7 +631,7 @@ def cmd_post(cfg, args):
         return
     if cfg.get("auto_text", True):
         fill_missing_texts(cfg)
-    # 같은 상품 복사는 자동으로 하지 않음 (원하면 3-1_같은상품복사.bat 실행)
+    copy_same_products(cfg)
     ready, skipped = [], []
     for d in sorted(x for x in rdir.iterdir() if x.is_dir()):
         data, why = read_folder(cfg, d)
