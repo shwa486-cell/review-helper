@@ -915,7 +915,19 @@ def cmd_auto(cfg, args):
     log("1/3 작성 가능한 상품 목록 갱신")
     cmd_list(cfg, argparse.Namespace(headless=False))
     log("2/3 후기 작성 · 같은 상품 복사 · 등록")
-    cmd_post(cfg, argparse.Namespace(dry_run=False, limit=100000, headless=False, stop_on_error=False))
+    post_args = argparse.Namespace(dry_run=False, limit=100000, headless=False, stop_on_error=False)
+
+    def photo_folders():
+        return {d.name for d in cfg["reviews_dir"].iterdir() if d.is_dir() and has_photo(d)}
+
+    for rnd in range(1, 6):
+        before = photo_folders()
+        cmd_post(cfg, post_args)
+        # 등록하는 동안 사용자가 새로 사진을 넣은 폴더가 있으면 한 번 더
+        new = photo_folders() - before
+        if not new:
+            break
+        log(f"등록하는 동안 사진이 새로 들어온 폴더 {len(new)}개가 있어 이어서 등록합니다.")
     log("3/3 사진이 필요한 상품 목록 열기")
     todo = cfg.get("todo_path") or BASE / "사진필요목록.txt"
     if todo.exists() and sys.platform == "win32":
