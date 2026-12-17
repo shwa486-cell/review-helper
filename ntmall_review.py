@@ -675,51 +675,65 @@ def fill_missing_texts(cfg):
     return n
 
 
+def product_keys(info):
+    """같은 상품인지 비교할 열쇠: 상품코드, 그리고 'TV쇼핑'·띄어쓰기·기호를 뺀 상품명."""
+    keys = []
+    m = re.search(r"openCommentPop\(\s*'([^']+)'", info.get("open_js") or "")
+    if m:
+        keys.append("code:" + m.group(1))
+    name = re.sub(r"^\s*TV\s*쇼핑", "", info.get("product", ""))
+    name = re.sub(r"[\s,./()\[\]_\-·]+", "", name).lower()
+    if name:
+        keys.append("name:" + name)
+    return keys
+
+
+def has_photo(d):
+    return any(f.suffix.lower() in IMG_EXT for f in d.iterdir())
+
+
 def copy_same_products(cfg):
-    """같은 상품을 여러 번 주문한 경우, 사진+후기가 준비된 폴더의 내용을
-    같은 상품의 비어 있는 다른 주문 폴더로 복사한다. 이미 뭔가 들어 있는 폴더는 건드리지 않는다."""
+    """같은 상품의 다른 주문 폴더 중 사진이 없는 폴더에 사진(+후기가 없으면 후기)을 복사한다.
+    원본은 이 계정의 준비된 폴더, 이미 등록 끝난 폴더(reviews_done*), 다른 계정 폴더에서 찾는다.
+    이미 사진이 들어 있는 폴더는 건드리지 않는다."""
     rdir = cfg["reviews_dir"]
-    groups = {}
+    sources = {}
+
+    def add_source(d):
+        info_p = d / "_상품정보.json"
+        if not info_p.exists() or not read_folder(cfg, d)[0]:
+            return
+        for k in product_keys(json.loads(info_p.read_text(encoding="utf-8"))):
+            sources.setdefault(k, d)
+
+    for d in sorted(x for x in rdir.iterdir() if x.is_dir()):   # 이 계정 폴더가 먼저
+        add_source(d)
+    for top in sorted(BASE.glob("reviews*")):
+        if top.is_dir() and top != rdir:
+            for d in sorted(x for x in top.iterdir() if x.is_dir()):
+                add_source(d)
+
+    copied = 0
+    per_src = {}
     for d in sorted(x for x in rdir.iterdir() if x.is_dir()):
         info_p = d / "_상품정보.json"
-        if not info_p.exists():
+        if not info_p.exists() or has_photo(d):
             continue
         info = json.loads(info_p.read_text(encoding="utf-8"))
-        key = re.sub(r"\s+", "", info.get("product", ""))
-        if key:
-            groups.setdefault(key, []).append(d)
-    # 다른 계정 폴더와 이미 등록 끝난 폴더(reviews_done*)에 있는 같은 상품 사진도 원본으로 쓸 수 있음
-    shared = {}
-    for top in sorted(BASE.glob("reviews*")):
-        if not top.is_dir() or top == rdir:
+        src = next((sources[k] for k in product_keys(info) if k in sources), None)
+        if not src or src == d:
             continue
-        for d in sorted(x for x in top.iterdir() if x.is_dir()):
-            info_p = d / "_상품정보.json"
-            if not info_p.exists() or not read_folder(cfg, d)[0]:
-                continue
-            k = re.sub(r"\s+", "", json.loads(info_p.read_text(encoding="utf-8")).get("product", ""))
-            shared.setdefault(k, d)
-    copied = 0
-    for key, dirs in groups.items():
-        src = next((d for d in dirs if read_folder(cfg, d)[0]), None) or shared.get(key)
-        if not src:
-            continue
-        files = [f for f in src.iterdir() if f.suffix.lower() in IMG_EXT or f.name == "review.txt"]
-        n = 0
-        for d in dirs:
-            if d == src:
-                continue
-            has_content = any(f.suffix.lower() in IMG_EXT or f.name == "review.txt" for f in d.iterdir())
-            if has_content:
-                continue
-            for f in files:
+        for f in src.iterdir():
+            if f.suffix.lower() in IMG_EXT:
                 shutil.copy2(f, d / f.name)
-            copied += 1
-            n += 1
-        if n:
-            where = "" if src.parent == rdir else f" ({src.parent.name} 에서)"
-            log(f"  {src.name}{where} → 같은 상품 {n}개 주문에 복사")
-    log(f"같은 상품 복사 완료: 비어 있던 폴더 {copied}개를 채웠습니다.")
+            elif f.name == "review.txt" and not (d / "review.txt").exists():
+                shutil.copy2(f, d / f.name)
+        copied += 1
+        per_src[src] = per_src.get(src, 0) + 1
+    for src, n in per_src.items():
+        where = "" if src.parent == rdir else f" ({src.parent.name} 에서)"
+        log(f"  {src.name}{where} → 같은 상품 {n}개 주문에 복사")
+    log(f"같은 상품 복사 완료: 사진이 없던 폴더 {copied}개를 채웠습니다.")
     return copied
 
 
