@@ -701,8 +701,10 @@ def copy_same_products(cfg):
 
     def add_source(d):
         info_p = d / "_상품정보.json"
-        if not info_p.exists() or not read_folder(cfg, d)[0]:
+        if not info_p.exists() or not has_photo(d):
             return
+        if (d / "review.txt").exists() and not read_folder(cfg, d)[0]:
+            return  # 후기가 있는데 글자수 등이 맞지 않는 폴더는 원본으로 쓰지 않음
         for k in product_keys(json.loads(info_p.read_text(encoding="utf-8"))):
             sources.setdefault(k, d)
 
@@ -766,6 +768,8 @@ def cmd_copy(cfg, args):
     if cfg.get("auto_text", True):
         fill_missing_texts(cfg)
     copy_same_products(cfg)
+    if cfg.get("auto_text", True):
+        fill_missing_texts(cfg)   # 사진만 복사돼 온 폴더에 후기 넣기
     write_todo(cfg)
 
 
@@ -777,6 +781,8 @@ def cmd_post(cfg, args):
     if cfg.get("auto_text", True):
         fill_missing_texts(cfg)
     copy_same_products(cfg)
+    if cfg.get("auto_text", True):
+        fill_missing_texts(cfg)   # 사진만 복사돼 온 폴더에 후기 넣기
     ready, skipped = [], []
     for d in sorted(x for x in rdir.iterdir() if x.is_dir()):
         data, why = read_folder(cfg, d)
